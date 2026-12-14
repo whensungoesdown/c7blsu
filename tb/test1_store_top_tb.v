@@ -174,8 +174,14 @@ c7blsu uut (
     
     // CSR/DMW inputs (fixed)
     .lsu_sc(lsu_sc),
+    .lsu_stb_err(),
+    .lsu_stb_err_ovf(),
+    .lsu_stb_err_vaddr(),
+    .csr_lsu_stb_err_clr(1'b0),
     .csr_lsu_crmd_da(csr_lsu_crmd_da),
     .csr_lsu_crmd_pg(csr_lsu_crmd_pg),
+    .csr_lsu_dmw0_mat(2'b00),
+    .csr_lsu_dmw1_mat(2'b00),
     .csr_lsu_dmw0_pseg(csr_lsu_dmw0_pseg),
     .csr_lsu_dmw0_vseg(csr_lsu_dmw0_vseg),
     .csr_lsu_dmw1_pseg(csr_lsu_dmw1_pseg),
@@ -272,6 +278,22 @@ integer test_failed;
 // Monitor for wr_fin signals
 integer wr_fin_monitor_count;
 integer wr_fin_check_error;
+
+// With STB_BUFFER = 0 every store is strongly ordered: lsu_ecl_wr_fin_ls3
+// comes in the B cycle or up to 2 cycles after it, never without a B.
+integer b_age;
+initial b_age = 100;
+always @(negedge clk) begin
+    #1;     // after the testbench tasks have driven this edge
+    if (biu_lsu_wr_fin_ls3)
+        b_age = 0;
+    else if (b_age < 100)
+        b_age = b_age + 1;
+    if (lsu_ecl_wr_fin_ls3 === 1'b1 && b_age > 2) begin
+        $display("[%0t] WR_FIN ERROR: lsu_ecl_wr_fin_ls3=1 without a B response", $time);
+        wr_fin_check_error = wr_fin_check_error + 1;
+    end
+end
 
 // Initialization
 initial begin
@@ -466,8 +488,8 @@ task test_byte_position_0;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        // Wait for LS2 stage
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -520,8 +542,8 @@ task test_byte_position_1;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        // Wait for LS2 stage
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -574,8 +596,8 @@ task test_byte_position_2;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        // Wait for LS2 stage
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -628,8 +650,8 @@ task test_byte_position_3;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        // Wait for LS2 stage
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -682,8 +704,8 @@ task test_byte_position_4;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        // Wait for LS2 stage
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -736,8 +758,8 @@ task test_byte_position_5;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        // Wait for LS2 stage
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -790,8 +812,8 @@ task test_byte_position_6;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        // Wait for LS2 stage
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -844,8 +866,8 @@ task test_byte_position_7;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        // Wait for LS2 stage
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -922,7 +944,8 @@ task test_sb_unaligned_example;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -980,7 +1003,8 @@ task test_sh_unaligned_example;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         // Print address information
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
@@ -1038,13 +1062,14 @@ task test_sw_unaligned_example;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
-        
-        // Print address information
-        $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
-        $display("  Address[2:0] = 3'b%b (Position 1-3)", lsu_biu_wr_addr_ls2[2:0]);
-        
-        expected_strb = 8'b00001110;
+        // ALE in E: the store is dropped, no write request may follow
+        repeat(10) begin
+            @(negedge clk);
+            if (lsu_biu_wr_req_ls2 !== 1'b0 || lsu_ecl_wr_fin_ls3 !== 1'b0) begin
+                $display("  ERROR: write request or wr_fin after an ALE");
+                local_error = 1;
+            end
+        end
         
         if (ale_exception !== 1) begin
             $display("  ERROR: ALE exception should be triggered!");
@@ -1052,12 +1077,11 @@ task test_sw_unaligned_example;
         end    
         
         ale_exception = 0;
-        send_biu_response_with_wr_fin();
         
         // Display test result with detailed info
         if (local_error == 0 && wr_fin_check_error == 0) begin
-            $display("  [Test %0d] PASS - Addr: 0x%h, WSTRB: 0b%b, ALE exception correctly triggered", 
-                     test_count, lsu_biu_wr_addr_ls2, lsu_biu_wr_strb_ls2);
+            $display("  [Test %0d] PASS - Addr: 0x%h, ALE exception correctly triggered, no write", 
+                     test_count, test_addr);
             test_passed = test_passed + 1;
         end else begin
             $display("  [Test %0d] FAIL", test_count);
@@ -1116,7 +1140,8 @@ task test_sb_aligned_0;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
         $display("  Address[2:0] = 3'b%b (Position 0)", lsu_biu_wr_addr_ls2[2:0]);
@@ -1169,7 +1194,8 @@ task test_sb_aligned_4;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
         $display("  Address[2:0] = 3'b%b (Position 4)", lsu_biu_wr_addr_ls2[2:0]);
@@ -1223,7 +1249,8 @@ task test_sh_aligned_0;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
         $display("  Address[2:0] = 3'b%b (Position 0-1)", lsu_biu_wr_addr_ls2[2:0]);
@@ -1276,7 +1303,8 @@ task test_sh_aligned_2;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
         $display("  Address[2:0] = 3'b%b (Position 2-3)", lsu_biu_wr_addr_ls2[2:0]);
@@ -1329,7 +1357,8 @@ task test_sw_aligned_0;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
         $display("  Address[2:0] = 3'b%b (Position 0-3)", lsu_biu_wr_addr_ls2[2:0]);
@@ -1382,7 +1411,8 @@ task test_sw_aligned_4;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
         $display("  Address[2:0] = 3'b%b (Position 4-7)", lsu_biu_wr_addr_ls2[2:0]);
@@ -1460,7 +1490,8 @@ task test_32bit_boundary;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
         $display("  Address[2:0] = 3'b%b (Position 3)", lsu_biu_wr_addr_ls2[2:0]);
@@ -1514,7 +1545,8 @@ task test_cross_32bit_boundary;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
         $display("  Address[2:0] = 3'b%b (Position 4)", lsu_biu_wr_addr_ls2[2:0]);
@@ -1568,7 +1600,8 @@ task test_high_address;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
         $display("  Generated Address (LS2): 0x%h", lsu_biu_wr_addr_ls2);
         $display("  Address[2:0] = 3'b%b (Position 0-3)", lsu_biu_wr_addr_ls2[2:0]);
@@ -1606,13 +1639,14 @@ endtask
 
 task test_wr_fin_signal;
     integer local_error;
+    integer seen;
     
     begin
         local_error = 0;
         test_count = test_count + 1;
         
         $display("\n[Test %0d] Testing WR_FIN signal propagation", test_count);
-        $display("  Testing lsu_ecl_wr_fin_ls3 output from biu_lsu_wr_fin_ls3");
+        $display("  Testing lsu_ecl_wr_fin_ls3 after the B response (biu_lsu_wr_fin_ls3)");
         
         // Simple store operation to trigger wr_fin
         @(posedge clk);
@@ -1625,44 +1659,20 @@ task test_wr_fin_signal;
         @(posedge clk);
         ecl_lsu_valid_e = 0;
         
-        repeat(2) @(posedge clk);
+        // Wait for the write request (from the STB, one cycle after LS2)
+        wait_wr_req();
         
-        // Send BIU response with wr_fin
-        @(posedge clk);
-        biu_lsu_wr_ack_ls2 = 1;
-        @(posedge clk);
-        biu_lsu_wr_ack_ls2 = 0;
-        
-        // Check if lsu_ecl_wr_fin_ls3 is low before wr_fin
+        // No finish before the B response
         if (lsu_ecl_wr_fin_ls3 !== 1'b0) begin
             $display("  ERROR: lsu_ecl_wr_fin_ls3 should be 0 before biu_lsu_wr_fin_ls3");
             local_error = 1;
         end
-        
-        // Trigger wr_fin
-        @(posedge clk);
-        biu_lsu_wr_fin_ls3 = 1;
-        
-        // Wait one clock cycle for signal propagation
-        @(posedge clk);
-        // Check if lsu_ecl_wr_fin_ls3 is high when wr_fin is asserted
-        if (lsu_ecl_wr_fin_ls3 !== 1'b1) begin
-            $display("  ERROR: lsu_ecl_wr_fin_ls3 should be 1 when biu_lsu_wr_fin_ls3=1");
-            $display("    Expected: 1, Actual: %b", lsu_ecl_wr_fin_ls3);
+
+        // Ack, B response, then exactly one lsu_ecl_wr_fin_ls3
+        send_wr_ack_and_fin(0, seen);
+        if (seen != 1)
             local_error = 1;
-        end
-        
-        @(posedge clk);
-        biu_lsu_wr_fin_ls3 = 0;
-        
-        // Wait one clock cycle for signal propagation
-        @(posedge clk);
-        // Check if lsu_ecl_wr_fin_ls3 goes back to low
-        if (lsu_ecl_wr_fin_ls3 !== 1'b0) begin
-            $display("  ERROR: lsu_ecl_wr_fin_ls3 should return to 0 after biu_lsu_wr_fin_ls3=0");
-            local_error = 1;
-        end
-        
+
         if (local_error == 0) begin
             $display("  [Test %0d] PASS - WR_FIN signal correctly propagated", test_count);
             test_passed = test_passed + 1;
@@ -1736,49 +1746,70 @@ function integer verify_wstrb_and_check_data;
 endfunction
 
 task send_biu_response_with_wr_fin;
+    integer seen;
     begin
-        @(posedge clk);
-        biu_lsu_wr_ack_ls2 = 1;
-        @(posedge clk);
-        biu_lsu_wr_ack_ls2 = 0;
-        
-        // Wait a few cycles for write completion
-        repeat(2) @(posedge clk);
-        
-        // Assert wr_fin signal
-        @(posedge clk);
-        biu_lsu_wr_fin_ls3 = 1;
-        wr_fin_monitor_count = wr_fin_monitor_count + 1;
-        $display("  [WR_FIN] biu_lsu_wr_fin_ls3 asserted at time %0t", $time);
-        
-        // Wait one clock cycle for signal propagation
-        @(posedge clk);
-        // Check if lsu_ecl_wr_fin_ls3 follows
-        if (lsu_ecl_wr_fin_ls3 !== 1'b1) begin
-            $display("  [WR_FIN ERROR] lsu_ecl_wr_fin_ls3 not asserted!");
-            $display("    Expected: 1, Actual: %b", lsu_ecl_wr_fin_ls3);
-            wr_fin_check_error = wr_fin_check_error + 1;
-        end else begin
-            $display("  [WR_FIN OK] lsu_ecl_wr_fin_ls3 correctly asserted");
-        end
-        
-        @(posedge clk);
-        biu_lsu_wr_fin_ls3 = 0;
-        
-        // Wait one clock cycle for signal propagation
-        @(posedge clk);
-        // Check if lsu_ecl_wr_fin_ls3 deasserts
-        if (lsu_ecl_wr_fin_ls3 !== 1'b0) begin
-            $display("  [WR_FIN ERROR] lsu_ecl_wr_fin_ls3 not deasserted!");
-            $display("    Expected: 0, Actual: %b", lsu_ecl_wr_fin_ls3);
-            wr_fin_check_error = wr_fin_check_error + 1;
-        end else begin
-            $display("  [WR_FIN OK] lsu_ecl_wr_fin_ls3 correctly deasserted");
-        end
-        
-        repeat(2) @(posedge clk);
+        send_wr_ack_and_fin(1, seen);
     end
 endtask
+
+// Wait (up to 20 cycles) until the LSU requests the write. Returns at a
+// negedge with lsu_biu_wr_req_ls2 high, so the write port can be checked.
+task wait_wr_req;
+    integer n;
+    begin
+        n = 0;
+        @(negedge clk);
+        while (lsu_biu_wr_req_ls2 !== 1'b1 && n < 20) begin
+            @(negedge clk);
+            n = n + 1;
+        end
+        if (lsu_biu_wr_req_ls2 !== 1'b1) begin
+            $display("  [WR_REQ ERROR] no lsu_biu_wr_req_ls2 within 20 cycles");
+            wr_fin_check_error = wr_fin_check_error + 1;
+        end
+    end
+endtask
+
+// Ack the pending write as the BIU does (while the request is up), send a
+// one-cycle B response (biu_lsu_wr_fin_ls3) two cycles later and count the
+// cycles with lsu_ecl_wr_fin_ls3 in the B cycle and the 3 after it. A
+// strongly-ordered store ends when the STB is empty, one cycle after B.
+// Returns the count, which has to be 1.
+task send_wr_ack_and_fin;
+    input   verbose;
+    output  integer seen;
+    integer n;
+    begin
+        @(negedge clk);
+        biu_lsu_wr_ack_ls2 = lsu_biu_wr_req_ls2;
+        @(negedge clk);
+        biu_lsu_wr_ack_ls2 = 0;
+
+        repeat(2) @(negedge clk);
+        biu_lsu_wr_fin_ls3 = 1;
+        wr_fin_monitor_count = wr_fin_monitor_count + 1;
+        if (verbose)
+            $display("  [WR_FIN] biu_lsu_wr_fin_ls3 asserted at time %0t", $time);
+
+        seen = 0;
+        for (n = 0; n < 4; n = n + 1) begin
+            #1;
+            if (lsu_ecl_wr_fin_ls3 === 1'b1)
+                seen = seen + 1;
+            @(negedge clk);
+            biu_lsu_wr_fin_ls3 = 0;
+        end
+
+        if (seen == 1) begin
+            if (verbose)
+                $display("  [WR_FIN OK] lsu_ecl_wr_fin_ls3 asserted for one cycle after the B response");
+        end else begin
+            $display("  [WR_FIN ERROR] lsu_ecl_wr_fin_ls3 high for %0d cycle(s) after the B response, expected 1", seen);
+            wr_fin_check_error = wr_fin_check_error + 1;
+        end
+    end
+endtask
+
 
 task verify_wstrb_data_combination;
     input [7:0] wstrb;
@@ -1840,16 +1871,6 @@ always @(posedge clk) begin
         $display("[%0t] Load Data Return: data=0x%h", $time, lsu_ecl_data_ls3);
     end
     
-    // Monitor wr_fin signal - check for errors
-    if (lsu_ecl_wr_fin_ls3 && !biu_lsu_wr_fin_ls3) begin
-        $display("[%0t] WR_FIN ERROR: lsu_ecl_wr_fin_ls3=1 but biu_lsu_wr_fin_ls3=0", $time);
-        wr_fin_check_error = wr_fin_check_error + 1;
-    end
-    
-    if (biu_lsu_wr_fin_ls3 && !lsu_ecl_wr_fin_ls3) begin
-        $display("[%0t] WR_FIN ERROR: biu_lsu_wr_fin_ls3=1 but lsu_ecl_wr_fin_ls3=0", $time);
-        wr_fin_check_error = wr_fin_check_error + 1;
-    end
     
     // Optional monitor for LL/SC signals
     if (lsu_ecl_sc_fin_e) begin

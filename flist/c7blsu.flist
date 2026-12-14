@@ -1,2 +1,3 @@
 ${PROJECT_ROOT}/rtl/c7blsu_defs.v 
 ${PROJECT_ROOT}/rtl/c7blsu.v 
+${PROJECT_ROOT}/rtl/c7blsu_stb.v 

@@ -17,7 +17,14 @@
 // revision may defer loads to LS3, where they first check the Store Buffer
 // before proceeding to the BIU.
 
-module c7blsu(
+module c7blsu #(
+   // STB entries (>= 2)
+   parameter STB_DEPTH  = 4,
+   // 1: CC/WUC stores finish when they enter the STB. 0: every store waits
+   // until it is written, as without an STB. Devices must be mapped SUC
+   // (strongly-ordered) before this is set to 1.
+   parameter STB_BUFFER = 1
+)(
    input              clk,
    input              resetn,
 
@@ -55,37 +62,30 @@ module c7blsu(
    output             lsu_except_pme_ls2,
    output [31:0]      lsu_except_pme_badv_ls2,
 
-   // ibar/dbar/sc finish in E
+   // sc finishes in E. ibar/dbar finish in E when the STB is empty,
+   // otherwise in the cycle it becomes empty (the _e names are kept).
    output             lsu_ecl_ibar_fin_e,
    output             lsu_ecl_dbar_fin_e,
    output             lsu_ecl_sc_fin_e,
 
    output             lsu_sc,
+
+   // Asynchronous write error of a buffered store: level, until cleared by
+   // csr_lsu_stb_err_clr. vaddr is the virtual address of the first faulting
+   // store, ovf is set if more faults came before the clear.
+   output             lsu_stb_err,
+   output             lsu_stb_err_ovf,
+   output [31:0]      lsu_stb_err_vaddr,
+   input              csr_lsu_stb_err_clr,
    // LLBit set by LL.W / cleared by SC.W, in E
    output             lsu_csr_llb_set_e,
    output             lsu_csr_llb_clr_e,
 
    input              csr_lsu_llb,
 
-   //--------------------------------------------------
-   // STB Interface
-   //--------------------------------------------------
-
-//   output                             lsu_stb_store_ls1,
-//   output                             lsu_stb_valid_ls2,
-//   output [31:2]                      lsu_stb_addr_ls2,
-//   output [5:0]                       lsu_stb_attrs_ls2,
-//   output [63:0]                      lsu_stb_store_data_ls3,
-//   
-//   input  [3:0]                       stb_lsu_slots_valid,
-//
-//   // lsu load bypassing forwarding check
-//   output                             lsu_stb_req_ls3,
-//   output [31:0]                      lsu_stb_addr_ls3,
-//   input                              stb_lsu_hit_ls2,
-//   input  [31:0]                      stb_lsu_data_ls2,
-//
-//   output                             lsu_stb_drain_entire_stb,
+   // The store buffer (c7blsu_stb) is inside the LSU and drives the BIU
+   // write port below. It is drained continuously; IBAR and DBAR wait until
+   // it is empty.
 
    //--------------------------------------------------
    // BIU Interface
@@ -119,6 +119,9 @@ module c7blsu(
 
    input  [2:0]       csr_lsu_dmw1_pseg,
    input  [2:0]       csr_lsu_dmw1_vseg,
+
+   input  [1:0]       csr_lsu_dmw0_mat,
+   input  [1:0]       csr_lsu_dmw1_mat,
 
    input  [18:0]      csr_dtlb_tlbehi_vppn,
 
@@ -208,6 +211,21 @@ module c7blsu(
 
    wire [31:0]        lsu_paddr_ls2;
 
+   wire [4:0]         lsu_align_mode_e;
+   wire [4:0]         lsu_align_mode_ls1;
+   wire [4:0]         lsu_align_mode_ls2;
+   wire [4:0]         lsu_align_mode_ls3;
+
+   wire               lsu_iocsr_ls1;
+   wire               lsu_iocsr_ls2;
+
+   // STB
+   wire               stb_lsu_full;
+   wire               stb_lsu_empty;
+   wire               stb_lsu_ld_hit_ls2;
+   wire               stb_lsu_ld_fwd_ls2;
+   wire [63:0]        stb_lsu_ld_data_ls2;
+
 
    wire lsu_dbar_e = ecl_lsu_dbar_e;
    wire lsu_ibar_e = ecl_lsu_ibar_e;
@@ -291,6 +309,9 @@ module c7blsu(
    // If no llb set, sc do not perform store
    wire lsu_store_e = lsu_sb || lsu_sh || lsu_sd  || lsu_sw  || (lsu_scw && csr_lsu_llb) || (lsu_scd && csr_lsu_llb); 
 
+   wire lsu_iocsr_e = lsu_op_e == `LLSU_IOCSRRD_B || lsu_op_e == `LLSU_IOCSRRD_H || lsu_op_e == `LLSU_IOCSRRD_W || lsu_op_e == `LLSU_IOCSRRD_D ||
+                      lsu_op_e == `LLSU_IOCSRWR_B || lsu_op_e == `LLSU_IOCSRWR_H || lsu_op_e == `LLSU_IOCSRWR_W || lsu_op_e == `LLSU_IOCSRWR_D;
+
    wire lsu_load_ls1;
    wire lsu_store_ls1;
    wire lsu_load_ls2;
@@ -321,8 +342,28 @@ module c7blsu(
    assign lsu_ecl_except_ale_badv_e = lsu_addr_e;
 
 
-   assign lsu_ecl_ibar_fin_e = lsu_ibar_e & lsu_valid_e;
-   assign lsu_ecl_dbar_fin_e = lsu_dbar_e & lsu_valid_e;
+   // IBAR and DBAR finish when the STB is empty: in E if it already is,
+   // otherwise they wait. IBAR has to wait as well, because the IFU and the
+   // ICU read memory through the BIU without checking the STB.
+   wire ibar_wait_q;
+   wire dbar_wait_q;
+   wire ibar_pend = (lsu_ibar_e & lsu_valid_e) | ibar_wait_q;
+   wire dbar_pend = (lsu_dbar_e & lsu_valid_e) | dbar_wait_q;
+
+   dffrl_ns #(1) ibar_wait_reg (
+      .din   (ibar_pend & ~stb_lsu_empty),
+      .clk   (clk),
+      .rst_l (resetn),
+      .q     (ibar_wait_q));
+
+   dffrl_ns #(1) dbar_wait_reg (
+      .din   (dbar_pend & ~stb_lsu_empty),
+      .clk   (clk),
+      .rst_l (resetn),
+      .q     (dbar_wait_q));
+
+   assign lsu_ecl_ibar_fin_e = ibar_pend & stb_lsu_empty;
+   assign lsu_ecl_dbar_fin_e = dbar_pend & stb_lsu_empty;
 
 
 
@@ -474,13 +515,96 @@ module c7blsu(
 
 
    //
+   // Memory access type and ordering (LS2)
+   //
+
+   // MAT of the access: CRMD.DATM is not implemented, so DA mode is SUC (its
+   // reset value). In PG mode a DMW hit uses DMWn.MAT, otherwise the DTLB.
+   wire [1:0] lsu_mat_ls2 = da_mode        ? 2'b00 :
+                            match_dmw0_ls2 ? csr_lsu_dmw0_mat :
+                            match_dmw1_ls2 ? csr_lsu_dmw1_mat :
+                                             tlb_s_mat;
+
+   // Strongly-ordered accesses: SUC memory and IOCSR, or every access when
+   // STB_BUFFER is 0. A strongly-ordered store finishes only after it has
+   // been written (B response); a strongly-ordered load is issued only when
+   // the STB is empty. CC and WUC stores finish when they enter the STB.
+   wire lsu_so_ls2 = (lsu_mat_ls2 == 2'b00) | lsu_iocsr_ls2 | (STB_BUFFER == 0);
+
+   wire tlb_exc_ls2 = tlbr_exception_ls2 | pil_exception_ls2 | pis_exception_ls2 |
+                      ppi_exception_ls2 | pme_exception_ls2;
+
+   // A write fault of a buffered (CC/WUC) store is not reported in the
+   // pipeline. The STB keeps it as a sticky error, raised as an interrupt
+   // through lsu_stb_err and cleared by software (STBERR CSR). Loads and
+   // stores go on normally while it is pending.
+
+   //
+   // Store: push into the STB
+   //
+
+   wire st_wait_q;      // STB full, store held in LS2
+
+   wire st_pend_ls2  = (lsu_valid_ls2 & lsu_store_ls2 & ~tlb_exc_ls2) | st_wait_q;
+   wire stb_push_ls2 = st_pend_ls2 & ~stb_lsu_full;
+
+   dffrl_ns #(1) st_wait_reg (
+      .din   (st_pend_ls2 & stb_lsu_full),
+      .clk   (clk),
+      .rst_l (resetn),
+      .q     (st_wait_q));
+
+   // A strongly-ordered store is pushed behind the older stores and stays in
+   // LS2 (the core stalls) until the STB pops its entry, i.e. its own B
+   // response: stb_lsu_so_done, and stb_lsu_so_fault if it failed.
+   wire stb_lsu_so_done;
+   wire stb_lsu_so_fault;
+
+   wire lsu_wr_high32_ls2 = lsu_paddr_ls2[2];
+   wire [63:0] lsu_stb_data_ls2 = lsu_wr_high32_ls2 ? {lsu_wdata_ls2, 32'b0} : {32'b0, lsu_wdata_ls2};
+   wire [7:0]  lsu_stb_strb_ls2 = lsu_wr_high32_ls2 ? {lsu_wstrb_ls2, 4'b0}  : {4'b0, lsu_wstrb_ls2};
+
+   // A buffered store ends in its push cycle; a strongly-ordered one ends
+   // with its B response, with a precise bus error if its write faulted.
+   wire st_fin_ls2 = (stb_push_ls2 & ~lsu_so_ls2) | (stb_lsu_so_done & ~stb_lsu_so_fault);
+   wire so_buserr  = stb_lsu_so_fault;
+
+   //
+   // Load: STB check, forward or BIU read request
+   //
+
+   // bytes read by the load in the 8-byte word
+   wire [7:0] lsu_ld_size_mask_ls2 = lsu_align_mode_ls2[0] ? 8'b1111_1111 :
+                                     lsu_align_mode_ls2[1] ? 8'b0000_1111 :
+                                     lsu_align_mode_ls2[2] ? 8'b0000_0011 :
+                                                             8'b0000_0001;
+   wire [7:0] lsu_ld_mask_ls2 = lsu_ld_size_mask_ls2 << lsu_paddr_ls2[2:0];
+
+   wire ld_wait_q;      // load held in LS2 until the STB allows it
+
+   wire ld_pend_ls2 = (lsu_valid_ls2 & lsu_load_ls2 & ~tlb_exc_ls2) | ld_wait_q;
+
+   // A CC/WUC load forwards from the youngest hitting store if it covers all
+   // bytes, waits if it covers only some, and goes to the BIU on no hit.
+   wire ld_fwd_ls2   = ld_pend_ls2 & ~lsu_so_ls2 & stb_lsu_ld_hit_ls2 & stb_lsu_ld_fwd_ls2;
+   wire ld_block_ls2 = lsu_so_ls2 ? ~stb_lsu_empty
+                                  : (stb_lsu_ld_hit_ls2 & ~stb_lsu_ld_fwd_ls2);
+   wire ld_issue_ls2 = ld_pend_ls2 & ~ld_block_ls2 & ~ld_fwd_ls2;
+
+   dffrl_ns #(1) ld_wait_reg (
+      .din   (ld_pend_ls2 & ld_block_ls2),
+      .clk   (clk),
+      .rst_l (resetn),
+      .q     (ld_wait_q));
+
+   //
    // BIU read request
    //
 
-  
-   // 
+
+   //
    // When managing the lsu_biu_rd_req_ls2 signals (the same with
-   // lsu_biu_wr_req_ls2), three implementation options exist:
+   // stb_biu_wr_req in c7blsu_stb), three implementation options exist:
    //
    // Option 1, lsu_biu_rd_req_ls2 = biu_rd_req_in;
    // Since biu_rd_req_in may involve combinational logic on the BIU side,
@@ -495,14 +619,14 @@ module c7blsu(
    // Option 3, lsu_biu_rd_req_ls2 = biu_rd_req_in | biu_rd_req_q;
    // This resembles AXI-style VALID/READY signaling in most cases:
    //
-   // lsu_valid_ls2 & lsu_load_ls2 : _-_____
+   // ld_issue_ls2                 : _-_____
    // biu_lsu_rd_ack_ls2           : _____-_
    // lsu_biu_rd_req_ls2           : _-----_
    //
    // However, when start and end occur in the same cycle, the behavior
    // changes:
    //
-   // lsu_valid_ls2 & lsu_load_ls2 : _-_____
+   // ld_issue_ls2                 : _-_____
    // biu_lsu_rd_ack_ls2           : _--____
    // lsu_biu_rd_req_ls2           : _--____
    //
@@ -511,7 +635,7 @@ module c7blsu(
    //
 
 
-   // lsu_valid_ls2 & lsu_load_ls2        : _-_____
+   // ld_issue_ls2                        : _-_____
    // biu_lsu_rd_ack_ls2                  : _____-_
    //
    // biu_rd_req_in                       : _----__
@@ -520,14 +644,8 @@ module c7blsu(
    wire biu_rd_req_in;
    wire biu_rd_req_q;
 
-   //assign biu_rd_req_in = (biu_rd_req_q & ~biu_lsu_rd_ack_ls2) | (lsu_valid_ls2 & lsu_load_ls2);
-   //assign biu_rd_req_in = (biu_rd_req_q & ~(biu_lsu_rd_ack_ls2 | tlbr_exception_ls2)) | (lsu_valid_ls2 & lsu_load_ls2);
-   //assign biu_rd_req_in = (~(biu_lsu_rd_ack_ls2 | tlbr_exception_ls2)) & ((lsu_valid_ls2 & lsu_load_ls2) | biu_rd_req_q);
-   //
-   // tlb_related_exceptions contains pis and pme, which are not suppose to
-   // happen during a ld
-   //assign biu_rd_req_in = (~(biu_lsu_rd_ack_ls2 | tlbr_exception_ls2 | pil_exception_ls2 | ppi_exception_ls2)) & ((lsu_valid_ls2 & lsu_load_ls2) | biu_rd_req_q);
-   assign biu_rd_req_in = (~(biu_lsu_rd_ack_ls2 | tlbr_exception_ls2 | pil_exception_ls2 | ppi_exception_ls2)) & ((lsu_valid_ls2 & lsu_load_ls2) | biu_rd_req_q);
+   // TLB exceptions and STB errors are already masked in ld_issue_ls2
+   assign biu_rd_req_in = ~biu_lsu_rd_ack_ls2 & (ld_issue_ls2 | biu_rd_req_q);
 
    dffrl_ns #(1) biu_rd_req_reg (
       .din   (biu_rd_req_in),
@@ -537,52 +655,50 @@ module c7blsu(
       //.se(), .si(), .so());
 
    assign lsu_biu_rd_req_ls2 = biu_rd_req_q;
-   //assign lsu_biu_rd_req_ls2 = biu_rd_req_q & (da_mode | match_dmw0 | match_dmw1 | (tlb_s_found & tlb_s_v));
-
-   //assign lsu_biu_rd_addr_ls2 = {lsu_addr_ls2[31:3], 3'b000}; // 64-bit align
-   //assign lsu_biu_rd_addr_ls2 = lsu_addr_ls2;
    assign lsu_biu_rd_addr_ls2 = lsu_paddr_ls2;
 
    //
-   // BIU write request 
+   // Store buffer, drives the BIU write port
    //
 
-   // lsu_valid_ls2 & lsu_store_ls2       : _-_____
-   // biu_lsu_wr_ack_ls2                  : _____-_
-   //
-   // biu_wr_req_in                       : _----__
-   // biu_wr_red_q                        : __----_
-   
-   wire biu_wr_req_in;
-   wire biu_wr_req_q;
-   
+   c7blsu_stb #(
+      .DEPTH                           (STB_DEPTH)
+   ) u_stb (
+      .clk                             (clk),
+      .resetn                          (resetn),
 
-   //assign biu_wr_req_in = (biu_wr_req_q & ~biu_lsu_wr_ack_ls2) | (lsu_valid_ls2 & lsu_store_ls2);
-   //assign biu_wr_req_in = (biu_wr_req_q & ~(biu_lsu_wr_ack_ls2 | tlbr_exception_ls2)) | (lsu_valid_ls2 & lsu_store_ls2);
-   //assign biu_wr_req_in = (~(biu_lsu_wr_ack_ls2 | tlbr_exception_ls2)) & ((lsu_valid_ls2 & lsu_store_ls2) | biu_wr_req_q);
-   //assign biu_wr_req_in = (~(biu_lsu_wr_ack_ls2 | tlbr_exception_ls2 | pis_exception_ls2 | ppi_exception_ls2 | pme_exception_ls2)) & ((lsu_valid_ls2 & lsu_store_ls2) | biu_wr_req_q);
-   assign biu_wr_req_in = (~(biu_lsu_wr_ack_ls2 | tlbr_exception_ls2 | pis_exception_ls2 | ppi_exception_ls2 | pme_exception_ls2)) & ((lsu_valid_ls2 & lsu_store_ls2) | biu_wr_req_q);
+      .lsu_stb_push_ls2                (stb_push_ls2),
+      .lsu_stb_paddr_ls2               (lsu_paddr_ls2),
+      .lsu_stb_vaddr_ls2               (lsu_addr_ls2),
+      .lsu_stb_data_ls2                (lsu_stb_data_ls2),
+      .lsu_stb_strb_ls2                (lsu_stb_strb_ls2),
+      .lsu_stb_so_ls2                  (lsu_so_ls2),
 
-   dffrl_ns #(1) biu_wr_req_reg (
-      .din   (biu_wr_req_in),
-      .clk   (clk),
-      .rst_l (resetn),
-      .q     (biu_wr_req_q));
-      //.se(), .si(), .so());
+      .stb_lsu_full                    (stb_lsu_full),
+      .stb_lsu_empty                   (stb_lsu_empty),
 
-   assign lsu_biu_wr_req_ls2 = biu_wr_req_q;
-   //assign lsu_biu_wr_req_ls2 = biu_wr_req_q & (da_mode | match_dmw0 | match_dmw1 | (tlb_s_found & tlb_s_v));
+      .lsu_stb_ld_paddr_ls2            (lsu_paddr_ls2),
+      .lsu_stb_ld_mask_ls2             (lsu_ld_mask_ls2),
+      .stb_lsu_ld_hit_ls2              (stb_lsu_ld_hit_ls2),
+      .stb_lsu_ld_fwd_ls2              (stb_lsu_ld_fwd_ls2),
+      .stb_lsu_ld_data_ls2             (stb_lsu_ld_data_ls2),
 
-   //assign lsu_biu_wr_addr_ls2 = {lsu_addr_ls2[31:3], 3'b000}; // 64-bit align
-   //assign lsu_biu_wr_addr_ls2 = lsu_addr_ls2;
-   assign lsu_biu_wr_addr_ls2 = lsu_paddr_ls2;
+      .stb_lsu_so_done                 (stb_lsu_so_done),
+      .stb_lsu_so_fault                (stb_lsu_so_fault),
 
+      .stb_lsu_err                     (lsu_stb_err),
+      .stb_lsu_err_ovf                 (lsu_stb_err_ovf),
+      .stb_lsu_err_vaddr               (lsu_stb_err_vaddr),
+      .lsu_stb_err_clr                 (csr_lsu_stb_err_clr),
 
-
-   //wire lsu_wr_high32_ls2 = lsu_addr_ls2[2];
-   wire lsu_wr_high32_ls2 = lsu_paddr_ls2[2];
-   assign lsu_biu_wr_data_ls2 = lsu_wr_high32_ls2 ? {lsu_wdata_ls2, 32'b0} : {32'b0, lsu_wdata_ls2};
-   assign lsu_biu_wr_strb_ls2 = lsu_wr_high32_ls2 ? {lsu_wstrb_ls2, 4'b0} : {4'b0, lsu_wstrb_ls2};
+      .stb_biu_wr_req                  (lsu_biu_wr_req_ls2),
+      .stb_biu_wr_addr                 (lsu_biu_wr_addr_ls2),
+      .stb_biu_wr_data                 (lsu_biu_wr_data_ls2),
+      .stb_biu_wr_strb                 (lsu_biu_wr_strb_ls2),
+      .biu_stb_wr_ack                  (biu_lsu_wr_ack_ls2),
+      .biu_stb_wr_fin                  (biu_lsu_wr_fin_ls3),
+      .biu_stb_wr_fault                (biu_lsu_wr_fault_ls3)
+   );
 
 
    //
@@ -591,13 +707,14 @@ module c7blsu(
 
    wire data_high32_ls3 = lsu_addr_ls3[2]; // should be lsu_paddr_ls3, but it is the same
 
-   wire [31:0] data_rdata_input_ls3 = data_high32_ls3 ? biu_lsu_data_ls3[63:32] : biu_lsu_data_ls3[31:0];
+   // forwarded from the STB in LS2, or read from the BIU
+   wire        lsu_fwd_vld_ls3;
+   wire [63:0] lsu_fwd_data_ls3;
+   wire [63:0] lsu_rdata_ls3 = lsu_fwd_vld_ls3 ? lsu_fwd_data_ls3 : biu_lsu_data_ls3;
+
+   wire [31:0] data_rdata_input_ls3 = data_high32_ls3 ? lsu_rdata_ls3[63:32] : lsu_rdata_ls3[31:0];
 
 
-   wire [4:0] lsu_align_mode_e;
-   wire [4:0] lsu_align_mode_ls1;
-   wire [4:0] lsu_align_mode_ls2;
-   wire [4:0] lsu_align_mode_ls3;
 
    assign lsu_align_mode_e[0] = !(lsu_scw || lsu_scd) && (lsu_ld ||lsu_lld);
    assign lsu_align_mode_e[1] = !(lsu_scw || lsu_scd) && (lsu_lw ||lsu_llw||lsu_lwu);
@@ -625,13 +742,14 @@ module c7blsu(
 	   ({32{!lsu_align_mode_ls3[4] && !lsu_align_mode_ls3[3] && !lsu_align_mode_ls3[2] && !lsu_align_mode_ls3[1]}} & {31'd0, 1'b1}) ; // data_scsucceed = 1'b1
 
    assign lsu_ecl_data_ls3 = lsu_align_res_ls3;
-   assign lsu_ecl_data_valid_ls3 = biu_lsu_data_valid_ls3;
+   assign lsu_ecl_data_valid_ls3 = biu_lsu_data_valid_ls3 | lsu_fwd_vld_ls3;
    // If it is a scw, it also writes rd register
    //assign lsu_ecl_data_ls3 = lsu_scw_q ? 32'b1 : lsu_align_res_ls3;
    //assign lsu_ecl_data_valid_ls3 = lsu_scw_q ? biu_lsu_wr_fin_ls3 : biu_lsu_data_valid_ls3;
 
 
-   assign lsu_ecl_wr_fin_ls3 = biu_lsu_wr_fin_ls3;
+   // the name is kept for the EXU: a buffered store finishes in LS2
+   assign lsu_ecl_wr_fin_ls3 = st_fin_ls2;
 
    assign lsu_valid_e = ecl_lsu_valid_e;
    assign lsu_op_e = ecl_lsu_op_e;
@@ -651,8 +769,9 @@ module c7blsu(
    //
    //   E   : ecl_lsu_*_e pulse for one cycle. Address add, decode, ALE,
    //         LLBit set/clear, sc_fin, ibar_fin, dbar_fin (all _e wires;
-   //         the outputs lsu_ecl_except_ale_e, lsu_ecl_*_fin_e and
-   //         lsu_csr_llb_*_e are valid in this cycle).
+   //         the outputs lsu_ecl_except_ale_e, lsu_ecl_sc_fin_e and
+   //         lsu_csr_llb_*_e are valid in this cycle; ibar/dbar_fin_e
+   //         wait until the STB is empty).
    //   LS1 : E registered. DTLB search with lsu_addr_ls1.
    //   LS2 : DTLB result, TLB exceptions, BIU request armed. The request
    //         (lsu_biu_*_req_ls2) is registered and held until the BIU ack.
@@ -730,6 +849,13 @@ module c7blsu(
       .q   (lsu_wstrb_ls1));
       //.se(), .si(), .so());
 
+   dffe_ns #(1) lsu_iocsr_ls1_reg (
+      .din (lsu_iocsr_e),
+      .clk (clk),
+      .en  (lsu_valid_e),
+      .q   (lsu_iocsr_ls1));
+      //.se(), .si(), .so());
+
    dffe_ns #(5) lsu_align_mode_ls1_reg (
       .din (lsu_align_mode_e),
       .clk (clk),
@@ -795,6 +921,13 @@ module c7blsu(
       .q   (lsu_wstrb_ls2));
       //.se(), .si(), .so());
 
+   dffe_ns #(1) lsu_iocsr_ls2_reg (
+      .din (lsu_iocsr_ls1),
+      .clk (clk),
+      .en  (lsu_valid_ls1),
+      .q   (lsu_iocsr_ls2));
+      //.se(), .si(), .so());
+
    dffe_ns #(5) lsu_align_mode_ls2_reg (
       .din (lsu_align_mode_ls1),
       .clk (clk),
@@ -808,27 +941,42 @@ module c7blsu(
 
    // The memory read request is issued in LS2 via lsu_biu_rd_req_ls2. The
    // BIU's response time is variable, acknowledgment via biu_lsu_rd_ack_ls2
-   // may occur in the same cycle or be delayed. This acknowledgment signal
-   // initiates the subsequent pipeline stage, LS3.
+   // may occur in the same cycle or be delayed. This acknowledgment signal,
+   // or a forward from the STB, initiates the subsequent pipeline stage, LS3.
+
+   wire lsu_ls3_en = biu_lsu_rd_ack_ls2 | ld_fwd_ls2;
+
+   dffrl_ns #(1) lsu_fwd_vld_ls3_reg (
+      .din   (ld_fwd_ls2),
+      .clk   (clk),
+      .rst_l (resetn),
+      .q     (lsu_fwd_vld_ls3));
+
+   dffe_ns #(64) lsu_fwd_data_ls3_reg (
+      .din (stb_lsu_ld_data_ls2),
+      .clk (clk),
+      .en  (ld_fwd_ls2),
+      .q   (lsu_fwd_data_ls3));
+      //.se(), .si(), .so());
 
    dffe_ns #(32) lsu_addr_ls3_reg (
       .din (lsu_addr_ls2),
       .clk (clk),
-      .en  (biu_lsu_rd_ack_ls2),
+      .en  (lsu_ls3_en),
       .q   (lsu_addr_ls3));
       //.se(), .si(), .so());
 
    dffe_ns #(3) lsu_shift_ls3_reg (
       .din (lsu_shift_ls2),
       .clk (clk),
-      .en  (biu_lsu_rd_ack_ls2),
+      .en  (lsu_ls3_en),
       .q   (lsu_shift_ls3));
       //.se(), .si(), .so());
 
    dffe_ns #(5) lsu_align_mode_ls3_reg (
       .din (lsu_align_mode_ls2),
       .clk (clk),
-      .en  (biu_lsu_rd_ack_ls2),
+      .en  (lsu_ls3_en),
       .q   (lsu_align_mode_ls3));
       //.se(), .si(), .so());
 
@@ -839,9 +987,10 @@ module c7blsu(
 
    assign lsu_sc = lsu_scw_q;
 
-   assign lsu_ecl_except_buserr_ls3 = biu_lsu_fault_ls3 | biu_lsu_wr_fault_ls3;
+   // read fault of this load, or write fault of this strongly-ordered store
+   // (it is still in LS2). Buffered store faults go to lsu_stb_err instead.
+   assign lsu_ecl_except_buserr_ls3 = biu_lsu_fault_ls3 | so_buserr;
    assign lsu_ecl_except_buserr_badv_ls3 = biu_lsu_fault_ls3 ? lsu_addr_ls3 : lsu_addr_ls2;
-   //assign lsu_ecl_except_buserr_badv_ls3 = lsu_addr_ls2; // it is fine to use lsu_addr_ls2
 
    // Unimplmented signals
    assign lsu_ecl_except_ecc_ls3 = 1'b0;

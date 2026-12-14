@@ -4,35 +4,42 @@ c7blsu executes loads and stores for the cpu7b LA32R core. It takes a
 one-cycle request pulse from the EXU control logic (ECL) in the E stage,
 computes the effective address, checks alignment, translates the address
 (direct address mode, DMW0/DMW1, or the 32-entry DTLB), raises address and
-TLB exceptions, and issues one uncached read or write to the BIU. Read data
-is extracted and sign/zero extended. There is no data cache and no store
-buffer. The core stalls for the whole access, so only one access is in
-flight. The LSU also owns the DTLB and serves TLBSRCH, TLBWR, TLBFILL,
-TLBRD and INVTLB for it.
+TLB exceptions, and issues one uncached read to the BIU or pushes the
+store into the store buffer (STB), which writes it to the BIU. Read data is
+extracted and sign/zero extended, or forwarded from the STB. There is no
+data cache. The core stalls for each access until the LSU ends it, so only
+one access is in the LS stages, but up to `STB_DEPTH` finished stores can
+wait in the STB. The LSU also owns the DTLB and serves TLBSRCH, TLBWR,
+TLBFILL, TLBRD and INVTLB for it.
 
 ```
               ECL (E stage): valid / op / base / offset / wdata / ibar / dbar
                               |
                               v
-  +-------------+   +----------------+   +---------+   +-------------+   +-----------+
-  | E (_e)      |-->| LS1 _ls1 regs  |-->| c7btlb  |-->| LS2 _ls2    |-->| LS3       |
-  | addr, ALE,  |   | DA/DMW match,  |   | (DTLB)  |   | paddr, BIU  |   | extract,  |
-  | LL/SC, bar  |   | tlb_s_vld_ls1  |   | 1 cycle |   | rd/wr req   |   | extend    |
-  +-------------+   +----------------+   +---------+   +-------------+   +-----------+
-        |                                     |                                |
-        v                                     v                                v
-  ALE, sc/ibar/dbar fin,          TLBR/PIL/PIS/PPI/PME             data_valid / wr_fin /
-  LLBit set/clr -> ECL/CSR (_e)   + badv -> ECL (_ls2)             bus error -> ECL (_ls3)
+  +-------------+   +----------------+   +---------+   +-----------------+   +-----------+
+  | E (_e)      |-->| LS1 _ls1 regs  |-->| c7btlb  |-->| LS2 _ls2 regs   |-->| LS3       |
+  | addr, ALE,  |   | DA/DMW match,  |   | (DTLB)  |   | paddr, MAT, BIU |   | extract,  |
+  | LL/SC, bar  |   | tlb_s_vld_ls1  |   | 1 cycle |   | rd req, STB push|   | extend    |
+  +-------------+   +----------------+   +---------+   +-----------------+   +-----------+
+        |                                     |              |      ^             |
+        v                                     v              v      | fwd         v
+  ALE, sc/ibar/dbar fin,          TLBR/PIL/PIS/PPI/PME   +-----------------+  data_valid /
+  LLBit set/clr -> ECL/CSR        + badv -> ECL          | c7blsu_stb      |  wr_fin /
+                                                         | STB_DEPTH stores|  bus error
+                                                         +-----------------+  -> ECL
+                                                                  |
+                                                                  v BIU write port
 ```
 
 ## Files
 
 | File | Module | Purpose |
 |---|---|---|
-| `rtl/c7blsu.v` | `c7blsu` | Top: address generation, ALE, translation, DTLB instance, BIU handshake, load data alignment, LL/SC |
+| `rtl/c7blsu.v` | `c7blsu` | Top: address generation, ALE, translation, DTLB instance, MAT and ordering, BIU read request, STB push and load check, load data alignment, LL/SC |
+| `rtl/c7blsu_stb.v` | `c7blsu_stb` | Store buffer: in-order queue of translated stores, drains to the BIU write port, load hit/forward check, asynchronous write error |
 | `rtl/c7blsu_defs.v` | | 7-bit LSU opcode encodings (`LLSU_*`) |
 | `rtl/lib/swrvr_clib.v`, `rtl/lib/swrvr_dlib.v` | | Flop and mux library (`dffrl_ns`, `dffe_ns`, `dffrle_ns`, ...) |
-| `flist/`, `tb/`, `simulation/` | | File lists, testbenches (`tb_c7blsu.v`, store and load tops), test scripts |
+| `flist/`, `tb/`, `simulation/` | | File lists, testbenches (`tb_c7blsu.v`, store, load and STB tops), test scripts (`test1_store`, `test2_load`, `test3_stb`, `test4_stb_err`) |
 
 The DTLB is an instance of `c7btlb` (`u_dtlb`, `../c7btlb/rtl/c7btlb.v`,
 included through `flist/sim.files`), the same module as the ITLB.
@@ -43,11 +50,14 @@ The suffix of every LSU signal names the stage in which it is valid:
 
 ```
    E   : ecl_lsu_*_e pulse for one cycle. Address add, decode, ALE,
-         LLBit set/clear, sc_fin, ibar_fin, dbar_fin (all _e wires).
+         LLBit set/clear, sc_fin, ibar_fin, dbar_fin (all _e wires;
+         ibar/dbar_fin wait until the STB is empty).
    LS1 : E registered. DTLB search with lsu_addr_ls1.
-   LS2 : DTLB result, TLB exceptions, BIU request armed. The request
-         (lsu_biu_*_req_ls2) is registered and held until the BIU ack.
-   LS3 : BIU ack captures _ls2 into _ls3; read data / write finish.
+   LS2 : DTLB result, TLB exceptions, MAT. A load is checked against
+         the STB and forwarded, held, or sent to the BIU (the request
+         lsu_biu_rd_req_ls2 is registered and held until the ack). A
+         store is pushed into the STB.
+   LS3 : BIU read ack or STB forward captures _ls2 into _ls3; read data.
 
    Every stage register is enabled by the previous stage's valid (LS3 by
    the BIU ack), so its value is held while the core is stalled.
@@ -73,21 +83,22 @@ Combinational from the ECL inputs; there is no LSU register in this stage.
 | Output | Value | Used by |
 |---|---|---|
 | `lsu_ecl_except_ale_e` / `_badv_e` | `lsu_ale_e & lsu_valid_e`, `lsu_addr_e` | EXU `flush`, ECL `lsu_end`, registered to `lsu_except_ale_m` |
-| `lsu_ecl_ibar_fin_e` | `lsu_ibar_e & lsu_valid_e` | ECL `lsu_end` |
-| `lsu_ecl_dbar_fin_e` | `lsu_dbar_e & lsu_valid_e` | ECL `lsu_end` |
+| `lsu_ecl_ibar_fin_e` | IBAR and STB empty (in E, or later while it drains) | ECL `lsu_end` |
+| `lsu_ecl_dbar_fin_e` | DBAR and STB empty (in E, or later while it drains) | ECL `lsu_end` |
 | `lsu_ecl_sc_fin_e` | `SC.W & lsu_valid_e & ~llb` | ECL `lsu_end`, registered to `lsu_sc_fin_m` |
 | `lsu_csr_llb_set_e` | `LL.W & lsu_valid_e` | CSR LLBit |
 | `lsu_csr_llb_clr_e` | `SC.W & lsu_valid_e & llb` | CSR LLBit |
 
-Because these end in E, an ALE, IBAR, DBAR or failing SC.W does not stall
-the core.
+Because these end in E, an ALE or failing SC.W does not stall the core.
+IBAR and DBAR do not stall it either when the STB is empty; otherwise they
+stall it until the STB has drained (`ibar_wait_q`, `dbar_wait_q`).
 
 ### LS1 (cycle 1): `_ls1` registers
 
 - `lsu_valid_ls1 <= lsu_valid_e & ~lsu_ale_e`. The E values are registered
   with enable `lsu_valid_e`: `lsu_addr_ls1`, `lsu_shift_ls1`,
-  `lsu_load_ls1`, `lsu_store_ls1`, `lsu_wdata_ls1`, `lsu_wstrb_ls1`,
-  `lsu_align_mode_ls1`, and `lsu_scw_q` (`lsu_sc`).
+  `lsu_load_ls1`, `lsu_store_ls1`, `lsu_iocsr_ls1`, `lsu_wdata_ls1`,
+  `lsu_wstrb_ls1`, `lsu_align_mode_ls1`, and `lsu_scw_q` (`lsu_sc`).
 - DMW match on `lsu_addr_ls1[31:29]` (`match_dmw0_ls1`, `match_dmw1_ls1`).
 - DTLB search: `tlb_s_vld_ls1` for a load or store in PG mode without a DMW
   hit, key `lsu_addr_ls1[31:12]` and `CSR.ASID`. The DTLB latches the key
@@ -99,23 +110,33 @@ the core.
   enable `lsu_valid_ls1` (`lsu_addr_ls2`, `lsu_load_ls2`, ...).
 - `tlb_res_vld_ls2 <= tlb_s_vld_ls1` qualifies the DTLB result. The TLB
   exceptions TLBR/PIL/PIS/PPI/PME are decided in cycle 2.
-- `lsu_paddr_ls2`: DA, DMW0, DMW1 or DTLB physical address.
-- `lsu_valid_ls2` arms the BIU request unless a TLB exception blocks it.
-  The request register drives `lsu_biu_rd_req_ls2` / `lsu_biu_wr_req_ls2`
-  from cycle 3 until the BIU acks. The `_ls2` values stay stable while
-  waiting because the core is stalled.
+- `lsu_paddr_ls2`: DA, DMW0, DMW1 or DTLB physical address, and the MAT
+  (`lsu_mat_ls2`) that decides whether the access is strongly ordered.
+- A load is checked against the STB: forwarded (`ld_fwd_ls2`), held
+  (`ld_wait_q`), or sent to the BIU (`ld_issue_ls2`); the request register
+  drives `lsu_biu_rd_req_ls2` from the next cycle until the BIU acks.
+- A store is pushed into the STB (`stb_push_ls2`), or held while it is full
+  (`st_wait_q`). A buffered store ends here; a strongly-ordered one ends
+  when the STB is empty. The STB drives `lsu_biu_wr_req_ls2`.
+- A TLB exception stops the access here. The
+  `_ls2` values stay stable while waiting because the core is stalled.
 
 ### LS3 (BIU ack .. data / finish): `_ls3` registers
 
 - `lsu_addr_ls3`, `lsu_shift_ls3` and `lsu_align_mode_ls3` are captured on
-  `biu_lsu_rd_ack_ls2`.
-- Load data `biu_lsu_data_ls3` is extracted and extended combinationally
-  and returned with `lsu_ecl_data_valid_ls3`. A store ends with
-  `lsu_ecl_wr_fin_ls3` (B response). Bus faults end the access with
+  `biu_lsu_rd_ack_ls2` or on an STB forward.
+- Load data (`biu_lsu_data_ls3`, or the forwarded STB data one cycle after
+  LS2) is extracted and extended combinationally and returned with
+  `lsu_ecl_data_valid_ls3`. Bus faults end the access with
   `lsu_ecl_except_buserr_ls3`.
 
 The stages are not a throughput pipeline: the core stalls until the LSU
 ends the access, so each register holds the single in-flight request.
+
+> The BIU request timelines, the store path and some notes below describe
+> the LSU without the STB (they are the `STB_BUFFER` = 0 view of a load).
+> "Store buffer" at the end describes the current store, ordering and
+> barrier behaviour.
 
 ## Address generation
 
@@ -439,11 +460,11 @@ EXU rd_data_m = 1        -     -     -     -        1
 
 ## IBAR / DBAR
 
-`lsu_ecl_ibar_fin_e = ecl_lsu_ibar_e & lsu_valid_e` and
-`lsu_ecl_dbar_fin_e = ecl_lsu_dbar_e & lsu_valid_e`. Both complete in E.
-They are neither loads nor stores, so no DTLB search and no BIU request
-follow. Since there is a single outstanding access and no store buffer, no
-draining is needed.
+`lsu_ecl_ibar_fin_e = ibar_pend & stb_lsu_empty` and
+`lsu_ecl_dbar_fin_e = dbar_pend & stb_lsu_empty`. Both complete in E when
+the STB is empty, otherwise they wait until it has drained. IBAR waits too,
+because IFU and ICU reads do not check the STB. They are neither loads nor
+stores, so no DTLB search and no BIU request follow.
 
 ## DTLB maintenance (TLBSRCH, TLBWR/TLBFILL, TLBRD, INVTLB)
 
@@ -459,20 +480,21 @@ The CSR bit `TLBIDX.I_D` (bit 16, `c7bcsr.v:627`) selects the target TLB:
 
 ## Notes / limitations
 
-- No data cache and no store buffer (the STB ports are commented out);
-  every access is an uncached single BIU transaction. Only one access is
-  outstanding; the core stalls until it completes.
+- No data cache. Every load is an uncached single BIU read; stores go
+  through the STB. Only one access is in the LS stages; the core stalls
+  until it ends.
 - The BIU request is always armed from `lsu_valid_ls2`, so the first
   request cycle is cycle 3 even for DA and DMW accesses that need no DTLB
   lookup.
 - DMW match compares only `VSEG`; the DMW PLV0/PLV3 enable bits are not
   inputs, so a DMW window matches in any privilege level, including user
-  mode accessing a kernel window. DMW MAT is not used.
+  mode accessing a kernel window. DMW MAT is used only for the STB
+  ordering rules.
 - DA mode masks the address with `0x1FFFFFFF` instead of using VA as PA.
 - With DA = 0 and PG = 0 the address goes through the DMW/DTLB mux but no
   DTLB search is made, so a non-DMW address uses a stale `tlb_s_pfn`.
-- DTLB `MAT` is not used (`tlb_s_mat` unconnected beyond the port); all
-  accesses look the same to the BIU.
+- DTLB `MAT` is used only for the STB ordering rules; all accesses look
+  the same to the BIU.
 - DTLB matching ignores the page size `PS`; only 19-bit VPPN with 4 KB
   odd/even pages is matched (`c7btlb.v`).
 - PPI is checked for loads and stores, and is evaluated before PME in the
@@ -536,9 +558,125 @@ The CSR bit `TLBIDX.I_D` (bit 16, `c7bcsr.v:627`) selects the target TLB:
 | `biu_lsu_wr_fault_ls3` / `biu_lsu_wr_fault_code_ls3[1:0]` | in | Write fault (code unused) |
 | `csr_lsu_crmd_da` / `csr_lsu_crmd_pg` / `csr_dtlb_crmd_plv[1:0]` | in | Translation mode and privilege |
 | `csr_lsu_dmw{0,1}_{vseg,pseg}[2:0]` | in | DMW windows |
+| `csr_lsu_dmw0_mat` / `csr_lsu_dmw1_mat` | in | DMWn.MAT, for the STB ordering rules |
+| `lsu_stb_err` / `lsu_stb_err_ovf` / `lsu_stb_err_vaddr[31:0]` | out | Asynchronous write error of a buffered store (level), overflow, VA of the first failed store |
+| `csr_lsu_stb_err_clr` | in | Clear the STB write error (STBERR CSR write) |
 | `csr_dtlb_asid_asid[9:0]` / `csr_dtlb_tlbehi_vppn[18:0]` | in | Search / write key |
 | `csr_dtlb_tlbidx_{ne,ps,i_d,index}`, `csr_dtlb_tlbelo{0,1}_{ppn,g,mat,plv,d,v}`, `csr_dtlb_tlbrefill_ctx` | in | TLB write data and control |
 | `csr_dtlb_tlbfill_vld_e` / `csr_dtlb_tlbwr_vld_e` / `exu_dtlb_random_index[4:0]` | in | TLBFILL / TLBWR |
 | `exu_dtlb_tlbsrch_vld_e` / `exu_dtlb_tlbsrch_vld_m` | in | TLBSRCH issue / result cycle |
 | `exu_dtlb_invtlb_vld_e` / `_op_e[4:0]` / `_asid_e[9:0]` / `_vppn_e[18:0]` | in | INVTLB |
 | `dtlb_csr_*` | out | DTLB read and TLBSRCH results to CSR |
+
+## Store buffer
+
+`c7blsu_stb` (`u_stb`) holds up to `STB_DEPTH` (default 4) translated
+stores in program order and writes them to the BIU one at a time from the
+oldest entry. An entry is freed by its B response (`biu_lsu_wr_fin_ls3` or
+`biu_lsu_wr_fault_ls3`), not by the ack, because AXI does not order a read
+behind a write whose response has not come back. The STB is never flushed:
+every entry is a store that has already ended in the core.
+
+### Parameters (`c7blsu`)
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `STB_DEPTH` | 4 | STB entries, at least 2 |
+| `STB_BUFFER` | 0 | 0: every access is strongly ordered, so a store ends only after its B response, as without an STB. 1: CC/WUC stores end when they enter the STB. |
+
+### Memory access type
+
+The MAT of an access in LS2 is SUC (`2'b00`) in DA mode (CRMD.DATM is not
+implemented; SUC is its reset value), DMWn.MAT on a DMW hit
+(`csr_lsu_dmw0_mat`, `csr_lsu_dmw1_mat` from `c7bcsr`), and the DTLB MAT
+otherwise. An access is strongly ordered (`lsu_so_ls2`) if its MAT is SUC,
+if it is an IOCSR access, or if `STB_BUFFER` is 0.
+
+### Rules
+
+| Access | Behaviour |
+|---|---|
+| CC/WUC store | Pushed in LS2 and ends in the same cycle (`lsu_ecl_wr_fin_ls3`). Held in LS2 while the STB is full. |
+| Strongly-ordered store | Marked `so` and pushed behind the older stores; stays in LS2 until its own entry is popped (its B response, `stb_lsu_so_done`). A write fault gives a precise bus error with its own address (`stb_lsu_so_fault`). |
+| CC/WUC load | No entry writes a byte of the load: BIU read. The youngest such entry writes all bytes of the load: forwarded, data in LS3 one cycle later. Otherwise: held until those entries are written. |
+| Strongly-ordered load | Held until the STB is empty, then BIU read. |
+| IBAR, DBAR | End when the STB is empty. IBAR waits too, because IFU and ICU reads do not check the STB. |
+| TLB exception | Checked before the push or the read; a faulting store never enters the STB. |
+
+### Write errors of buffered stores (asynchronous)
+
+A buffered store has already ended when its write gets an error response,
+so the error cannot be precise. It is reported asynchronously, like an Arm
+SError or a Cortex-M imprecise BusFault:
+
+1. The failed entry is popped (not retried). The STB sets a sticky error
+   with the store's virtual address. Further errors before the clear keep
+   the first address and set the overflow bit.
+2. `lsu_stb_err` drives ESTAT.IS bit 5 (HWI1). It is taken as an interrupt
+   when CRMD.IE and ECFG.LIE bit 5 are set, so never inside exception
+   entry or the TLB refill handler, and ERA/PRMD of the interrupted code
+   are never overwritten.
+3. Software reads the error through two CSRs and clears it:
+
+| CSR | Name | Bits |
+|---|---|---|
+| 0x102 | STBERR | bit 0 E: error pending, write 1 to clear; bit 1 OVF: more than one error since the last clear |
+| 0x103 | STBEVA | Virtual address of the first failed store (read only) |
+
+Loads and stores go on normally while an error is pending. A strongly-
+ordered store's own fault is precise (bus error on the store) and does not
+set the sticky error, and an older buffered store's fault is never blamed
+on it. With `STB_BUFFER` = 0 every store is strongly ordered, so every
+write error is precise, as without an STB.
+
+The SoC2 Linux kernel enables ECFG.LIE bit 5 and handles the interrupt in
+`loongson32/irq.c` (`soc2_stb_error()`). It logs the address and clears the
+error; a user address is a SIGBUS (`BUS_ADRERR`) for the task, delivered on
+its next return to user, and a kernel address is a panic. To blame the
+right task, `switch_to()` calls `soc2_stb_sync(prev)`: `dbar 0` drains the
+STB, and a pending error is taken for `prev` before `next` runs (like Arm
+ESB/IESB).
+
+### Timing of a buffered store
+
+```
+cycle                 0     1     2     3     4 .. A    B
+ecl_lsu_valid_e       1     0     0     0     0         0
+lsu_valid_ls1         0     1     0     0     0         0
+lsu_valid_ls2         0     0     1     0     0         0
+stb_push_ls2          0     0     1     0     0         0
+lsu_ecl_wr_fin_ls3    0     0     1     0     0         0     store ends, core goes on
+lsu_biu_wr_req_ls2    0     0     0     0     1 .. 1    0     from STB entry 0
+biu_lsu_wr_ack_ls2    0     0     0     0     0 .. 1    0
+biu_lsu_wr_fin_ls3    0     0     0     0     0         1     B response: entry popped
+```
+
+With `STB_BUFFER` = 0, or for a SUC store, `lsu_ecl_wr_fin_ls3` comes in
+cycle B (with the B response, as without an STB) instead of cycle 2.
+
+### Before setting `STB_BUFFER` to 1
+
+Devices must be reached through a SUC mapping, otherwise a device status
+load could overtake an earlier device store. The SoC2 Linux kernel maps
+DMW0 (0xa0000000) MAT=CC and DMW1 (0x80000000) MAT=SUC; its UART accesses
+use the SUC window (`TO_UNCAC(0x20000)` = 0x80020000).
+
+### Tests
+
+`simulation/test3_stb` runs `tb/test3_stb_top_tb.v`: random byte, halfword
+and word loads and stores, IBAR and DBAR on a 32-byte region, against a BIU
+model with random ack and response delays that updates its memory only at
+the B response. It checks every load against a reference memory, the
+ordering of strongly-ordered loads, stores and barriers, and the final
+memory, for buffered CC, buffered SUC and `STB_BUFFER` = 0.
+
+`simulation/test4_stb_err` runs `tb/test4_stb_err_top_tb.v` with a BIU
+model that fails every write to PA 0xF000-0xFFFF. It checks that a buffered
+store's error is asynchronous (no bus error, loads and stores go on,
+`lsu_stb_err` with the right address), the overflow bit, the clear, the
+precise error of a strongly-ordered store, that a good strongly-ordered
+store is not blamed for an older buffered error, and the memory contents.
+
+The whole-core test `cpu7b/simulation/test109_stb_write_error` runs a
+program with `STB_BUFFER` = 1 that stores to an unmapped address through a
+CC window and checks the interrupt, ESTAT, STBERR, STBEVA and the clear.

@@ -16,3 +16,16 @@ echo ""
 cd ..
 
 
+
+cd test3_stb
+echo "test3_stb"
+./clean.sh
+echo ""
+cd ..
+
+cd test4_stb_err
+echo "test4_stb_err"
+./clean.sh
+echo ""
+cd ..
+

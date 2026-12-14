@@ -183,8 +183,14 @@ c7blsu dut (
     
     // CSR/DMW inputs (fixed)
     .lsu_sc(lsu_sc),
+    .lsu_stb_err(),
+    .lsu_stb_err_ovf(),
+    .lsu_stb_err_vaddr(),
+    .csr_lsu_stb_err_clr(1'b0),
     .csr_lsu_crmd_da(csr_lsu_crmd_da),
     .csr_lsu_crmd_pg(csr_lsu_crmd_pg),
+    .csr_lsu_dmw0_mat(2'b00),
+    .csr_lsu_dmw1_mat(2'b00),
     .csr_lsu_dmw0_pseg(csr_lsu_dmw0_pseg),
     .csr_lsu_dmw0_vseg(csr_lsu_dmw0_vseg),
     .csr_lsu_dmw1_pseg(csr_lsu_dmw1_pseg),
